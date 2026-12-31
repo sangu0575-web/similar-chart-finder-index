@@ -86,19 +86,17 @@ def extract_ticker_snapshots(
         with np.errstate(divide="ignore", invalid="ignore"):
             disp_map[p] = np.where(np.isfinite(ma_arr) & (ma_arr > 0), (closes / ma_arr - 1.0) * 100.0, np.nan)
 
+    # Fast, pandas-3.0-safe backward as-of join using ISO YYYY-MM-DD searchsorted (zero lookahead)
     if regime_df is not None and not regime_df.empty:
-        left_dates = pd.DataFrame({"date_dt": pd.to_datetime(dates), "row_idx": idx_arr})
-        right_reg = regime_df.copy()
-        right_reg["date_dt"] = pd.to_datetime(right_reg["date"])
-        right_reg = right_reg.sort_values("date_dt")
-        merged_reg = pd.merge_asof(
-            left_dates.sort_values("date_dt"),
-            right_reg[["date_dt", "market_regime", "market_regime_code"]],
-            on="date_dt",
-            direction="backward",
-        ).sort_values("row_idx")
-        regime_label_arr = merged_reg["market_regime"].fillna("UNKNOWN").to_numpy()
-        regime_code_arr = merged_reg["market_regime_code"].fillna(0).to_numpy(dtype=np.int8)
+        right_reg = regime_df.sort_values("date", ascending=True).reset_index(drop=True)
+        r_dates = right_reg["date"].astype(str).to_numpy()
+        r_labels = right_reg["market_regime"].astype(str).to_numpy()
+        r_codes = pd.to_numeric(right_reg["market_regime_code"], errors="coerce").fillna(0).to_numpy(dtype=np.int8)
+        r_pos = np.searchsorted(r_dates, dates, side="right") - 1
+        valid_r = r_pos >= 0
+        safe_pos = np.maximum(r_pos, 0)
+        regime_label_arr = np.where(valid_r, r_labels[safe_pos], "UNKNOWN")
+        regime_code_arr = np.where(valid_r, r_codes[safe_pos], np.int8(0)).astype(np.int8)
     else:
         regime_label_arr = np.full(n, "UNKNOWN", dtype=object)
         regime_code_arr = np.zeros(n, dtype=np.int8)

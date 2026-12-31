@@ -32,7 +32,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore OHLCV cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: backend/data/raw_ohlcv
           key: ohlcv-1550-${{ github.run_id }}
@@ -40,8 +40,21 @@ jobs:
             ohlcv-1550-
 
       - name: Build 1,550-stock (KR 400 + US 800 + R2K 350) 10Y EMA compact bundle
+        shell: bash
         run: |
-          python backend/scripts/build_1550_r2k.py --kr-limit 400 --us-base-limit 800 --us-r2k-limit 350 --years 10 --warmup-years 2
+          set -o pipefail
+          python backend/scripts/build_1550_r2k.py --kr-limit 400 --us-base-limit 800 --us-r2k-limit 350 --years 10 --warmup-years 2 2>&1 | tee build.log || {
+            ERR_MSG=$(tail -n 30 build.log | tr '\n' ' ' | tr '\r' ' ')
+            echo "::error title=BuildException::${ERR_MSG}"
+            exit 1
+          }
+
+      - name: Save OHLCV cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: backend/data/raw_ohlcv
+          key: ohlcv-1550-${{ github.run_id }}
 
       - name: Publish compact bundle to GitHub Release (latest-index)
         env:

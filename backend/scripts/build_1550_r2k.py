@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Fast 4-core low-RAM 1,550-stock (KR 400 + US 800 + Russell 2000 liquid 350) 10Y EMA bundle builder."""
+"""Crash-proof low-RAM 1,550-stock (KR 400 + US 800 + Russell 2000 liquid 350) 10Y EMA bundle builder."""
 
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import csv
 from datetime import date, datetime, timedelta, timezone
 import gc
@@ -158,7 +157,7 @@ def select_top_liquid_russell_tickers(
     candidates: dict[str, str],
     *,
     pick_count: int = 350,
-    batch_size: int = 125,
+    batch_size: int = 100,
 ) -> dict[str, str]:
     syms = list(candidates.keys())
     if len(syms) <= pick_count:
@@ -199,6 +198,11 @@ def select_top_liquid_russell_tickers(
 
     scored.sort(key=lambda x: x[0], reverse=True)
     chosen = {sym: candidates[sym] for _, sym in scored[:pick_count]}
+    if len(chosen) < pick_count:
+        for sym, nm in candidates.items():
+            if len(chosen) >= pick_count:
+                break
+            chosen.setdefault(sym, nm)
     if scored and chosen:
         logger.info(
             "Selected %d Russell 2000 liquid small-caps ($%.1fM/day ~ $%.1fM/day).",
@@ -216,13 +220,16 @@ def ensure_kr_ohlcv_cached(
     start_str: str,
     end_str: str,
     min_cached_bars: int = 120,
-    batch_size: int = 80,
+    batch_size: int = 60,
 ) -> None:
     RAW_KR_DIR.mkdir(parents=True, exist_ok=True)
-    missing: list[str] = [
-        c for c in kr_map if (df := load_cached_ohlcv(RAW_KR_DIR / f"{c}.parquet")) is None or len(df) < min_cached_bars
-    ]
+    missing: list[str] = []
+    for c in kr_map:
+        df = load_cached_ohlcv(RAW_KR_DIR / f"{c}.parquet")
+        if df is None or len(df) < min_cached_bars:
+            missing.append(c)
     if not missing:
+        logger.info("All %d KR parquets already cached.", len(kr_map))
         return
 
     logger.info("Downloading 12Y adjusted OHLCV for %d KR tickers via board-aware yfinance...", len(missing))
@@ -252,24 +259,26 @@ def ensure_kr_ohlcv_cached(
             logger.warning("KR batch %d warning: %s", i, exc)
 
     if fallback:
-        alt_map = {f"{c}.{alt}": c for c, alt in fallback}
-        try:
-            raw_alt = yf.download(
-                tickers=list(alt_map.keys()),
-                start=start_str,
-                end=end_str,
-                auto_adjust=True,
-                group_by="ticker",
-                threads=True,
-                progress=False,
-            )
-            single = len(alt_map) == 1
-            for yf_sym, code in alt_map.items():
-                norm = normalize_ohlcv_df(_extract_ticker_df_from_batch(raw_alt, yf_sym, single_mode=single))
-                if not norm.empty and len(norm) >= 60:
-                    save_ohlcv_atomic(RAW_KR_DIR / f"{code}.parquet", norm)
-        except Exception as exc:
-            logger.warning("KR fallback warning: %s", exc)
+        for i in range(0, len(fallback), batch_size):
+            f_chunk = fallback[i : i + batch_size]
+            alt_map = {f"{c}.{alt}": c for c, alt in f_chunk}
+            try:
+                raw_alt = yf.download(
+                    tickers=list(alt_map.keys()),
+                    start=start_str,
+                    end=end_str,
+                    auto_adjust=True,
+                    group_by="ticker",
+                    threads=True,
+                    progress=False,
+                )
+                single = len(alt_map) == 1
+                for yf_sym, code in alt_map.items():
+                    norm = normalize_ohlcv_df(_extract_ticker_df_from_batch(raw_alt, yf_sym, single_mode=single))
+                    if not norm.empty and len(norm) >= 60:
+                        save_ohlcv_atomic(RAW_KR_DIR / f"{code}.parquet", norm)
+            except Exception as exc:
+                logger.warning("KR fallback batch %d warning: %s", i, exc)
 
 
 def ensure_us_and_indices_cached(
@@ -278,30 +287,38 @@ def ensure_us_and_indices_cached(
     start_str: str,
     end_str: str,
     min_cached_bars: int = 120,
-    batch_size: int = 100,
+    batch_size: int = 80,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     RAW_US_DIR.mkdir(parents=True, exist_ok=True)
     RAW_INDEX_DIR.mkdir(parents=True, exist_ok=True)
 
-    raw_idx = yf.download(
-        tickers=["SPY", "^KS11"],
-        start=start_str,
-        end=end_str,
-        auto_adjust=True,
-        group_by="ticker",
-        threads=True,
-        progress=False,
-    )
-    spy_df = normalize_ohlcv_df(_extract_ticker_df_from_batch(raw_idx, "SPY", single_mode=False))
-    kospi_df = normalize_ohlcv_df(_extract_ticker_df_from_batch(raw_idx, "^KS11", single_mode=False))
-    if not spy_df.empty:
-        save_ohlcv_atomic(RAW_INDEX_DIR / "SPY.parquet", spy_df)
-    if not kospi_df.empty:
-        save_ohlcv_atomic(RAW_INDEX_DIR / "KOSPI.parquet", kospi_df)
+    spy_df = pd.DataFrame()
+    kospi_df = pd.DataFrame()
+    try:
+        raw_idx = yf.download(
+            tickers=["SPY", "^KS11"],
+            start=start_str,
+            end=end_str,
+            auto_adjust=True,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+        )
+        spy_df = normalize_ohlcv_df(_extract_ticker_df_from_batch(raw_idx, "SPY", single_mode=False))
+        kospi_df = normalize_ohlcv_df(_extract_ticker_df_from_batch(raw_idx, "^KS11", single_mode=False))
+        if not spy_df.empty:
+            save_ohlcv_atomic(RAW_INDEX_DIR / "SPY.parquet", spy_df)
+        if not kospi_df.empty:
+            save_ohlcv_atomic(RAW_INDEX_DIR / "KOSPI.parquet", kospi_df)
+    except Exception as exc:
+        logger.warning("Benchmark index download warning: %s", exc)
 
-    missing_us = [
-        s for s in us_map if (df := load_cached_ohlcv(RAW_US_DIR / f"{s}.parquet")) is None or len(df) < min_cached_bars
-    ]
+    missing_us: list[str] = []
+    for s in us_map:
+        df = load_cached_ohlcv(RAW_US_DIR / f"{s}.parquet")
+        if df is None or len(df) < min_cached_bars:
+            missing_us.append(s)
+
     logger.info("Downloading 12Y adjusted OHLCV for %d uncached US tickers (batch=%d)...", len(missing_us), batch_size)
     for i in range(0, len(missing_us), batch_size):
         chunk = missing_us[i : i + batch_size]
@@ -326,9 +343,16 @@ def ensure_us_and_indices_cached(
     return kospi_df, spy_df
 
 
-def _process_one_ticker_worker(task: tuple[str, str, str, str, pd.DataFrame, PipelineConfig, str]) -> Any:
-    mkt, tkr, nm, pq_str, reg_df, cfg, cutoff_date = task
-    df = load_cached_ohlcv(Path(pq_str))
+def _process_one_ticker_inproc(
+    mkt: str,
+    tkr: str,
+    nm: str,
+    pq_path: Path,
+    reg_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    cutoff_date: str,
+) -> Any:
+    df = load_cached_ohlcv(pq_path)
     if df is None or df.empty or len(df) < 60:
         return None
 
@@ -452,34 +476,48 @@ def main() -> int:
     ensure_kr_ohlcv_cached(kr_map, kr_boards, start_str=start_str, end_str=end_str)
     kospi_df, spy_df = ensure_us_and_indices_cached(us_map, start_str=start_str, end_str=end_str)
 
+    if kospi_df.empty:
+        kospi_df = load_cached_ohlcv(RAW_INDEX_DIR / "KOSPI.parquet") or pd.DataFrame()
+    if spy_df.empty:
+        spy_df = load_cached_ohlcv(RAW_INDEX_DIR / "SPY.parquet") or pd.DataFrame()
+
+    kr_cached_cnt = len(list(RAW_KR_DIR.glob("*.parquet")))
+    us_cached_cnt = len(list(RAW_US_DIR.glob("*.parquet")))
+    logger.info("OHLCV cache summary: KR=%d files, US=%d files.", kr_cached_cnt, us_cached_cnt)
+
     kospi_regime = build_market_regime_table(kospi_df, short_ma=20, long_ma=60, benchmark_name="KOSPI")
     spy_regime = build_market_regime_table(spy_df, short_ma=20, long_ma=60, benchmark_name="SPY")
 
     cutoff_date = (date.today() - timedelta(days=int(args.years * 365.25))).strftime("%Y-%m-%d")
-    tasks = [
-        ("KR", c, nm, str(RAW_KR_DIR / f"{c}.parquet"), kospi_regime, cfg, cutoff_date) for c, nm in sorted(kr_map.items())
+    specs = [
+        ("KR", c, nm, RAW_KR_DIR / f"{c}.parquet", kospi_regime) for c, nm in sorted(kr_map.items())
     ] + [
-        ("US", s, nm, str(RAW_US_DIR / f"{s}.parquet"), spy_regime, cfg, cutoff_date) for s, nm in sorted(us_map.items())
+        ("US", s, nm, RAW_US_DIR / f"{s}.parquet", spy_regime) for s, nm in sorted(us_map.items())
     ]
 
-    logger.info("Extracting 10Y EMA snapshots across %d stocks on 4 parallel workers...", len(tasks))
+    logger.info("Extracting 10Y EMA snapshots across %d stocks in-process (searchsorted vectorized)...", len(specs))
     scalar_frames: list[pd.DataFrame] = []
     price_i8_chunks: list[np.ndarray] = []
     obv_i8_chunks: list[np.ndarray] = []
     fwd_f16_chunks: list[np.ndarray] = []
     catalog_items: list[dict[str, Any]] = []
 
-    with ProcessPoolExecutor(max_workers=4) as pool:
-        for res in pool.map(_process_one_ticker_worker, tasks, chunksize=16):
-            if res is None:
-                continue
-            cat_entry, sub_meta, p_i8, o_i8, paths = res
-            catalog_items.append(cat_entry)
-            if sub_meta is not None:
-                scalar_frames.append(sub_meta)
-                price_i8_chunks.append(p_i8)
-                obv_i8_chunks.append(o_i8)
-                fwd_f16_chunks.append(paths)
+    for idx_i, (mkt, tkr, nm, pq_path, reg_df) in enumerate(specs, start=1):
+        res = _process_one_ticker_inproc(mkt, tkr, nm, pq_path, reg_df, cfg, cutoff_date)
+        if res is None:
+            continue
+        cat_entry, sub_meta, p_i8, o_i8, paths = res
+        catalog_items.append(cat_entry)
+        if sub_meta is not None:
+            scalar_frames.append(sub_meta)
+            price_i8_chunks.append(p_i8)
+            obv_i8_chunks.append(o_i8)
+            fwd_f16_chunks.append(paths)
+        if idx_i % 300 == 0:
+            logger.info("Extracted %d / %d stocks...", idx_i, len(specs))
+
+    if not scalar_frames:
+        raise RuntimeError(f"0 snapshots extracted! (KR cached={kr_cached_cnt}, US cached={us_cached_cnt})")
 
     meta_df = pd.concat(scalar_frames, ignore_index=True)
     del scalar_frames
