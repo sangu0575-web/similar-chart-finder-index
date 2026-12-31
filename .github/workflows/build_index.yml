@@ -1,0 +1,57 @@
+name: Build & Publish 1,550-Stock Index Bundle
+
+on:
+  push:
+    branches: ["main"]
+  schedule:
+    - cron: "30 21 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore OHLCV cache
+        uses: actions/cache@v4
+        with:
+          path: backend/data/raw_ohlcv
+          key: ohlcv-1550-${{ github.run_id }}
+          restore-keys: |
+            ohlcv-1550-
+
+      - name: Build 1,550-stock (KR 400 + US 800 + R2K 350) 10Y EMA compact bundle
+        run: |
+          python backend/scripts/build_1550_r2k.py --kr-limit 400 --us-base-limit 800 --us-r2k-limit 350 --years 10 --warmup-years 2
+
+      - name: Publish compact bundle to GitHub Release (latest-index)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-index"
+          NOTES="Automated 1,550-stock (KR 400 + US 800 + Russell2000 350, 10Y EMA) index bundle at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" backend/data/index_bundle.tar.gz backend/data/bundle_manifest.json --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" backend/data/index_bundle.tar.gz backend/data/bundle_manifest.json --title "Latest 1,550-Stock Compact Index Bundle" --notes "${NOTES}"
+          fi
